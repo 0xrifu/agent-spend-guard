@@ -1,0 +1,38 @@
+// Agent Spend Guard — TEE contract interface (Terminal 3 / T3N)
+//
+// Host packages vendored from Terminal-3/trinity release testnet-v1.0.12:
+// host:interfaces@2.4.0 and host:tenant@2.0.0. These are the three imports
+// of the `tenant-base` world on that release. Re-vendor from the release
+// you deploy to if it changes.
+package z:agent-spend-guard@0.1.0;
+
+// tenant-base only: no HTTP, so a stored policy can never leave the enclave
+// through this contract.
+world agent-spend-guard {
+  import host:tenant/tenant-context@2.0.0;
+  import host:interfaces/logging@2.4.0;
+  import host:interfaces/kv-store@2.4.0;
+
+  export contracts;
+}
+
+interface contracts {
+  record generic-input {
+    input:        option<list<u8>>,
+    user-profile: option<list<u8>>,
+    context:      option<list<u8>>,
+  }
+
+  // Store (or replace) the calling user's private spend policy.
+  // Refused for delegated (agent) calls.
+  store: func(req: generic-input) -> result<list<u8>, string>;
+
+  // Ask whether a payment is allowed. Returns only
+  // { "allowed": bool, "reason": string } — policy values never leave
+  // the enclave. An allowed check records the spend atomically.
+  check: func(req: generic-input) -> result<list<u8>, string>;
+
+  // Delete the calling user's policy and spend counters.
+  // Refused for delegated (agent) calls.
+  forget: func(req: generic-input) -> result<list<u8>, string>;
+}

@@ -1,0 +1,84 @@
+// End-to-end demo run against the local adapter. Mirrors the Rust
+// contract tests so the TS mirror and the enclave logic cannot drift.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { LocalSpendGuard } from "../src/local-adapter.ts";
+
+const DAY0 = 1_796_083_200; // 2026-12-01T00:00:00Z
+const POLICY = {
+  perTxCapCents: 5_000,
+  dailyCapCents: 12_000,
+  approvalThresholdCents: 4_000,
+  allowlist: ["coffee-shop", "bookstore"],
+};
+
+test("allow within policy, deny over caps and off-allowlist, rollover next day", async () => {
+  let now = DAY0;
+  const guard = new LocalSpendGuard(() => now);
+  const did = "did:t3n:alice";
+
+  // No policy yet.
+  assert.deepEqual(await guard.checkSpend(did, 100, "coffee-shop"), {
+    allowed: false,
+    reason: "NO_POLICY",
+  });
+
+  await guard.setPolicy(did, POLICY);
+
+  // Allow: $12 coffee.
+  assert.deepEqual(await guard.checkSpend(did, 1_200, "coffee-shop"), {
+    allowed: true,
+    reason: "ALLOW",
+  });
+  // Deny: counterparty not allowlisted.
+  assert.deepEqual(await guard.checkSpend(did, 100, "casino"), {
+    allowed: false,
+    reason: "COUNTERPARTY_NOT_ALLOWED",
+  });
+  // Deny: over the $50 per-transaction cap.
+  assert.deepEqual(await guard.checkSpend(did, 5_001, "bookstore"), {
+    allowed: false,
+    reason: "PER_TX_CAP_EXCEEDED",
+  });
+  // Deny: $45 is legal but above the $40 approval threshold.
+  assert.deepEqual(await guard.checkSpend(did, 4_500, "bookstore"), {
+    allowed: false,
+    reason: "APPROVAL_REQUIRED",
+  });
+
+  // Fill the $120 daily cap: $12 already spent, add 2 x $40 + $28 = $120.
+  assert.equal((await guard.checkSpend(did, 4_000, "coffee-shop")).allowed, true);
+  assert.equal((await guard.checkSpend(did, 4_000, "bookstore")).allowed, true);
+  assert.equal((await guard.checkSpend(did, 2_800, "coffee-shop")).allowed, true);
+  assert.deepEqual(await guard.checkSpend(did, 1, "coffee-shop"), {
+    allowed: false,
+    reason: "DAILY_CAP_EXCEEDED",
+  });
+
+  // Next UTC day: the counter rolls over and payments pass again.
+  now = DAY0 + 86_400;
+  assert.deepEqual(await guard.checkSpend(did, 100, "coffee-shop"), {
+    allowed: true,
+    reason: "ALLOW",
+  });
+
+  // Traction: every check counted, one unique DID.
+  const traction = await guard.getTraction();
+  assert.equal(traction.uniqueDids, 1);
+  assert.equal(traction.allows + traction.denies, traction.checks);
+  assert.ok(traction.checks >= 10);
+});
+
+test("policies are isolated per DID and forget removes them", async () => {
+  const guard = new LocalSpendGuard(() => DAY0);
+  await guard.setPolicy("did:t3n:alice", POLICY);
+  assert.deepEqual(await guard.checkSpend("did:t3n:bob", 100, "coffee-shop"), {
+    allowed: false,
+    reason: "NO_POLICY",
+  });
+  assert.equal(await guard.forgetPolicy("did:t3n:alice"), true);
+  assert.deepEqual(await guard.checkSpend("did:t3n:alice", 100, "coffee-shop"), {
+    allowed: false,
+    reason: "NO_POLICY",
+  });
+});

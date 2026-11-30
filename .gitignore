@@ -1,0 +1,9 @@
+node_modules/
+contract/target/
+.env
+.env.*
+*.env
+*secret*
+*credential*
+*.key
+*.pem

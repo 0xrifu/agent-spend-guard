@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agent Spend Guard — private spending policies for AI agents</title>
+<style>
+  :root { color-scheme: light dark; --accent:#0f766e; --deny:#b91c1c; --allow:#15803d; }
+  body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 880px; padding: 24px 16px 64px; line-height: 1.5; }
+  h1 { font-size: 1.6rem; margin-bottom: 4px; }
+  .sub { opacity: .75; margin-top: 0; }
+  section { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 12px; padding: 16px; margin: 16px 0; }
+  label { display: block; font-size: .85rem; margin: 10px 0 4px; }
+  input { width: 100%; box-sizing: border-box; padding: 8px; border-radius: 8px; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); background: transparent; color: inherit; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 9px 16px; cursor: pointer; margin-top: 12px; }
+  button.secondary { background: transparent; color: inherit; border: 1px solid color-mix(in srgb, currentColor 35%, transparent); }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .row > div { flex: 1 1 160px; }
+  .stats { display: flex; gap: 24px; flex-wrap: wrap; }
+  .stat b { font-size: 1.5rem; display: block; }
+  ul.log { list-style: none; padding: 0; margin: 8px 0 0; }
+  ul.log li { padding: 6px 0; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); font-family: ui-monospace, monospace; font-size: .9rem; }
+  .allow { color: var(--allow); font-weight: 700; }
+  .deny { color: var(--deny); font-weight: 700; }
+  .note { font-size: .85rem; opacity: .75; }
+</style>
+</head>
+<body>
+<h1>Agent Spend Guard</h1>
+<p class="sub">Your AI agent can spend — inside limits only you can see. The policy lives in a Terminal&nbsp;3 TEE vault; the agent gets yes/no answers, never the numbers.</p>
+
+<section>
+  <h2>1. Your private policy</h2>
+  <p class="note">Demo DID: <code id="did"></code> — stored locally in this browser for the demo. On T3N it is stored in the enclave under your DID.</p>
+  <div class="row">
+    <div><label>Per-transaction cap ($)</label><input id="perTx" type="number" min="0" step="0.01" value="50" /></div>
+    <div><label>Daily cap ($)</label><input id="daily" type="number" min="0" step="0.01" value="120" /></div>
+    <div><label>Approval above ($, blank = off)</label><input id="approval" type="number" min="0" step="0.01" value="40" /></div>
+  </div>
+  <label>Allowlisted counterparties (comma-separated)</label>
+  <input id="allowlist" type="text" value="coffee-shop, bookstore" />
+  <button id="savePolicy">Store policy</button>
+  <button id="forgetPolicy" class="secondary">Forget policy</button>
+  <span id="policyStatus" class="note"></span>
+</section>
+
+<section>
+  <h2>2. Agent payment attempts</h2>
+  <div class="row">
+    <div><label>Amount ($)</label><input id="amount" type="number" min="0" step="0.01" value="12" /></div>
+    <div><label>Counterparty</label><input id="counterparty" type="text" value="coffee-shop" /></div>
+  </div>
+  <button id="attempt">Ask the guard</button>
+  <button id="runScript" class="secondary">Run scripted agent</button>
+  <ul class="log" id="log"></ul>
+</section>
+
+<section>
+  <h2>Public traction dashboard</h2>
+  <p class="note">Aggregate counters only — no policies, amounts per user, or counterparties are published.</p>
+  <div class="stats">
+    <div class="stat"><b id="tChecks">0</b>checks</div>
+    <div class="stat"><b id="tAllows">0</b>allowed</div>
+    <div class="stat"><b id="tDenies">0</b>denied</div>
+    <div class="stat"><b id="tDids">0</b>unique DIDs</div>
+  </div>
+</section>
+
+<script src="app.js"></script>
+</body>
+</html>
