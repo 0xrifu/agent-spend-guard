@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable + wasm32-wasip2)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Rust contract tests
+        working-directory: contract
+        run: cargo test
+
+      - name: WASM component build
+        working-directory: contract
+        run: cargo build --release --target wasm32-wasip2
+
+      - name: Install Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install client dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: TypeScript typecheck
+        working-directory: client
+        run: npm run typecheck
+
+      - name: TypeScript e2e
+        working-directory: client
+        run: node --test test/e2e.test.ts
+
+      - name: Deploy dry-run
+        working-directory: client
+        run: node src/deploy.ts --dry-run
+
+      - name: Demo run
+        working-directory: client
+        run: node src/demo.ts
+
+      - name: Web demo syntax
+        run: node --check web/app.js
+        
