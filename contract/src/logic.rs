@@ -27,6 +27,33 @@ pub mod reason {
     pub const PER_TX_CAP_EXCEEDED: &str = "PER_TX_CAP_EXCEEDED";
     pub const DAILY_CAP_EXCEEDED: &str = "DAILY_CAP_EXCEEDED";
     pub const APPROVAL_REQUIRED: &str = "APPROVAL_REQUIRED";
+    pub const RATE_LIMITED: &str = "RATE_LIMITED";
+    pub const RESERVATION_NOT_FOUND: &str = "RESERVATION_NOT_FOUND";
+}
+
+/// Maximum allowlist entries a policy may carry.
+pub const MAX_ALLOWLIST_ENTRIES: usize = 64;
+/// Check/reserve calls allowed per DID per rate-limit window. Reason codes
+/// let an agent probe policy shape (binary-search a cap, enumerate the
+/// allowlist), so checks are budgeted; see README "Probing model".
+pub const MAX_CHECKS_PER_WINDOW: u32 = 100;
+pub const RATE_WINDOW_SECS: u64 = 60;
+/// Maximum live one-time approvals per user.
+pub const MAX_APPROVALS: usize = 16;
+
+/// Normalize a counterparty for comparison: EVM addresses (`0x` + 40 hex)
+/// compare case-insensitively; everything else stays exact-match.
+pub fn normalize_counterparty(counterparty: &str) -> String {
+    let bytes = counterparty.as_bytes();
+    if bytes.len() == 42
+        && bytes[0] == b'0'
+        && (bytes[1] == b'x' || bytes[1] == b'X')
+        && bytes[2..].iter().all(|b| b.is_ascii_hexdigit())
+    {
+        counterparty.to_ascii_lowercase()
+    } else {
+        counterparty.to_string()
+    }
 }
 
 /// A user's private spend policy. Amounts are integer minor units (cents)
@@ -41,6 +68,10 @@ pub struct Policy {
     pub approval_threshold_cents: u64,
     /// Counterparties the agent may pay (merchant ids / addresses / labels).
     pub allowlist: Vec<String>,
+    /// Currency the cent amounts are denominated in (e.g. "USD").
+    pub currency: String,
+    /// Maximum total per counterparty per UTC day. 0 disables.
+    pub per_counterparty_cap_cents: u64,
 }
 
 impl Policy {
@@ -58,6 +89,12 @@ impl Policy {
         if self.allowlist.iter().any(|c| c.trim().is_empty()) {
             return Err("allowlist entries must be non-empty");
         }
+        if self.allowlist.len() > MAX_ALLOWLIST_ENTRIES {
+            return Err("allowlist exceeds the entry limit");
+        }
+        if self.currency.trim().is_empty() {
+            return Err("currency must be non-empty");
+        }
         Ok(())
     }
 }
@@ -68,6 +105,39 @@ impl Policy {
 pub struct SpendState {
     pub day_index: u64,
     pub spent_today_cents: u64,
+    /// Allowance held by live reservations (not yet committed spend).
+    pub reserved_today_cents: u64,
+    /// Committed+reserved spend per normalized counterparty, today.
+    pub per_counterparty_today: HashMap<String, u64>,
+    /// Rate-limit window for check/reserve calls.
+    pub window_start_secs: u64,
+    pub window_checks: u32,
+}
+
+/// A one-time user approval for a specific payment above the threshold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    pub amount_cents: u64,
+    pub counterparty: String,
+    pub expires_at_secs: u64,
+}
+
+/// A reserved allowance hold, keyed by the caller's idempotency key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reservation {
+    pub amount_cents: u64,
+    pub counterparty: String,
+    pub day_index: u64,
+    pub committed: bool,
+}
+
+/// Today's counters preserved across `forget` so delete+re-store cannot
+/// reset the daily allowance. Expires naturally at rollover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tombstone {
+    pub day_index: u64,
+    pub spent_today_cents: u64,
+    pub per_counterparty_today: HashMap<String, u64>,
 }
 
 /// The answer to a spend check. Deliberately carries no policy values.
@@ -102,37 +172,103 @@ pub fn evaluate(
     counterparty: &str,
     now_secs: u64,
 ) -> Decision {
-    // Daily rollover: a new cluster day resets the counter.
-    let today = day_index(now_secs);
-    if state.day_index != today {
-        state.day_index = today;
-        state.spent_today_cents = 0;
-    }
+    evaluate_with_approvals(policy, state, &mut Vec::new(), amount_cents, counterparty, now_secs, true)
+}
+
+/// Core evaluation. With `record` true an ALLOW finalizes spend immediately
+/// (legacy check-and-record); with false it only validates (reserve path
+/// records the hold itself). A live one-time approval matching amount and
+/// counterparty is consumed to pass the approval threshold.
+pub fn evaluate_with_approvals(
+    policy: &Policy,
+    state: &mut SpendState,
+    approvals: &mut Vec<Approval>,
+    amount_cents: u64,
+    counterparty: &str,
+    now_secs: u64,
+    record: bool,
+) -> Decision {
+    rollover(state, now_secs);
+    approvals.retain(|a| a.expires_at_secs > now_secs);
 
     if amount_cents == 0 {
         return deny(reason::INVALID_AMOUNT);
     }
-    if !policy.allowlist.iter().any(|c| c == counterparty) {
+    let normalized = normalize_counterparty(counterparty);
+    if !policy
+        .allowlist
+        .iter()
+        .any(|c| normalize_counterparty(c) == normalized)
+    {
         return deny(reason::COUNTERPARTY_NOT_ALLOWED);
     }
     if amount_cents > policy.per_tx_cap_cents {
         return deny(reason::PER_TX_CAP_EXCEEDED);
     }
-    // Checked addition: an overflowing total is over any cap.
-    let projected = state.spent_today_cents.checked_add(amount_cents);
+    let projected = state
+        .spent_today_cents
+        .checked_add(state.reserved_today_cents)
+        .and_then(|t| t.checked_add(amount_cents));
     match projected {
         Some(total) if total <= policy.daily_cap_cents => {}
         _ => return deny(reason::DAILY_CAP_EXCEEDED),
     }
+    if policy.per_counterparty_cap_cents > 0 {
+        let cp_total = state
+            .per_counterparty_today
+            .get(&normalized)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(amount_cents);
+        match cp_total {
+            Some(total) if total <= policy.per_counterparty_cap_cents => {}
+            _ => return deny(reason::DAILY_CAP_EXCEEDED),
+        }
+    }
     if amount_cents > policy.approval_threshold_cents {
-        return deny(reason::APPROVAL_REQUIRED);
+        let pos = approvals.iter().position(|a| {
+            a.amount_cents == amount_cents
+                && normalize_counterparty(&a.counterparty) == normalized
+                && a.expires_at_secs > now_secs
+        });
+        match pos {
+            Some(i) => {
+                approvals.remove(i);
+            }
+            None => return deny(reason::APPROVAL_REQUIRED),
+        }
     }
 
-    state.spent_today_cents += amount_cents;
+    if record {
+        state.spent_today_cents += amount_cents;
+        *state.per_counterparty_today.entry(normalized).or_insert(0) += amount_cents;
+    }
     Decision {
         allowed: true,
         reason: reason::ALLOW,
     }
+}
+
+/// Monotonic daily rollover: only a strictly later day resets counters, so
+/// a backwards clock can never refund allowance.
+pub fn rollover(state: &mut SpendState, now_secs: u64) {
+    let today = day_index(now_secs);
+    if today > state.day_index {
+        state.day_index = today;
+        state.spent_today_cents = 0;
+        state.reserved_today_cents = 0;
+        state.per_counterparty_today.clear();
+    }
+}
+
+/// Budget check/reserve calls per DID. Returns false when over budget.
+pub fn rate_limit_ok(state: &mut SpendState, now_secs: u64) -> bool {
+    if now_secs >= state.window_start_secs.saturating_add(RATE_WINDOW_SECS) {
+        state.window_start_secs = now_secs;
+        state.window_checks = 0;
+    }
+    state.window_checks += 1;
+    state.window_checks <= MAX_CHECKS_PER_WINDOW
 }
 
 /// One user's vault entry: policy plus counters.
@@ -140,6 +276,8 @@ pub fn evaluate(
 pub struct VaultEntry {
     pub policy: Policy,
     pub state: SpendState,
+    pub approvals: Vec<Approval>,
+    pub reservations: HashMap<String, Reservation>,
 }
 
 /// The vault: policies keyed by the calling user's DID.
@@ -152,6 +290,7 @@ pub struct VaultEntry {
 #[derive(Debug, Default)]
 pub struct Vault {
     entries: HashMap<String, VaultEntry>,
+    tombstones: HashMap<String, Tombstone>,
 }
 
 impl Vault {
@@ -166,6 +305,17 @@ impl Vault {
         let mut vault = Self::new();
         vault.entries.insert(calling_user_did.to_string(), entry);
         vault
+    }
+
+    /// Build a vault carrying only a forget-tombstone (kv write-back path).
+    pub fn with_tombstone(calling_user_did: &str, tombstone: Tombstone) -> Self {
+        let mut vault = Self::new();
+        vault.tombstones.insert(calling_user_did.to_string(), tombstone);
+        vault
+    }
+
+    pub fn tombstone_for(&self, calling_user_did: &str) -> Option<Tombstone> {
+        self.tombstones.get(calling_user_did).cloned()
     }
 
     /// Clone the entry for a caller, if one exists, for kv-store write-back.
@@ -186,15 +336,32 @@ impl Vault {
         }
         policy.validate()?;
         // Replacing a policy keeps today's counters: a user must not be
-        // able to reset their daily spend by re-storing.
-        let state = self
-            .entries
-            .get(calling_user_did)
-            .map(|e| e.state.clone())
-            .unwrap_or_default();
+        // able to reset their daily spend by re-storing — including via
+        // forget+store, which leaves a tombstone applied here.
+        let (state, approvals, reservations) = match self.entries.get(calling_user_did) {
+            Some(e) => (e.state.clone(), e.approvals.clone(), e.reservations.clone()),
+            None => match self.tombstones.get(calling_user_did) {
+                Some(t) => (
+                    SpendState {
+                        day_index: t.day_index,
+                        spent_today_cents: t.spent_today_cents,
+                        per_counterparty_today: t.per_counterparty_today.clone(),
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                    HashMap::new(),
+                ),
+                None => (SpendState::default(), Vec::new(), HashMap::new()),
+            },
+        };
         self.entries.insert(
             calling_user_did.to_string(),
-            VaultEntry { policy, state },
+            VaultEntry {
+                policy,
+                state,
+                approvals,
+                reservations,
+            },
         );
         Ok(())
     }
@@ -209,17 +376,198 @@ impl Vault {
         now_secs: u64,
     ) -> Decision {
         match self.entries.get_mut(calling_user_did) {
-            Some(entry) => evaluate(&entry.policy, &mut entry.state, amount_cents, counterparty, now_secs),
+            Some(entry) => {
+                if !rate_limit_ok(&mut entry.state, now_secs) {
+                    return deny(reason::RATE_LIMITED);
+                }
+                evaluate_with_approvals(
+                    &entry.policy,
+                    &mut entry.state,
+                    &mut entry.approvals,
+                    amount_cents,
+                    counterparty,
+                    now_secs,
+                    true,
+                )
+            }
             None => deny(reason::NO_POLICY),
         }
     }
 
-    /// Delete the caller's policy and counters. Refused for delegated calls.
+    /// Delete the caller's policy. Refused for delegated calls. Today's
+    /// counters survive as a tombstone until rollover, so forget+store
+    /// cannot reset the daily allowance.
     pub fn forget(&mut self, calling_user_did: &str, is_delegated: bool) -> Result<bool, &'static str> {
         if is_delegated {
             return Err("delegated callers cannot forget a policy");
         }
-        Ok(self.entries.remove(calling_user_did).is_some())
+        match self.entries.remove(calling_user_did) {
+            Some(entry) => {
+                self.tombstones.insert(
+                    calling_user_did.to_string(),
+                    Tombstone {
+                        day_index: entry.state.day_index,
+                        spent_today_cents: entry.state.spent_today_cents,
+                        per_counterparty_today: entry.state.per_counterparty_today.clone(),
+                    },
+                );
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Grant a one-time approval for a specific payment above the
+    /// threshold. Only the user themselves may approve.
+    pub fn approve(
+        &mut self,
+        calling_user_did: &str,
+        is_delegated: bool,
+        amount_cents: u64,
+        counterparty: &str,
+        expires_at_secs: u64,
+        now_secs: u64,
+    ) -> Result<(), &'static str> {
+        if is_delegated {
+            return Err("delegated callers cannot approve payments");
+        }
+        if amount_cents == 0 {
+            return Err("approval amount must be positive");
+        }
+        if expires_at_secs <= now_secs {
+            return Err("approval expiry must be in the future");
+        }
+        let entry = self
+            .entries
+            .get_mut(calling_user_did)
+            .ok_or("no policy stored")?;
+        entry.approvals.retain(|a| a.expires_at_secs > now_secs);
+        if entry.approvals.len() >= MAX_APPROVALS {
+            return Err("too many live approvals");
+        }
+        entry.approvals.push(Approval {
+            amount_cents,
+            counterparty: counterparty.to_string(),
+            expires_at_secs,
+        });
+        Ok(())
+    }
+
+    /// Reserve allowance for a payment under an idempotency key. Retrying
+    /// with the same key returns the original decision without reserving
+    /// twice. The hold counts against the daily and per-counterparty caps
+    /// until `commit` (payment succeeded) or `release` (payment failed).
+    pub fn reserve(
+        &mut self,
+        calling_user_did: &str,
+        amount_cents: u64,
+        counterparty: &str,
+        idempotency_key: &str,
+        now_secs: u64,
+    ) -> Decision {
+        let entry = match self.entries.get_mut(calling_user_did) {
+            Some(e) => e,
+            None => return deny(reason::NO_POLICY),
+        };
+        rollover(&mut entry.state, now_secs);
+        if let Some(existing) = entry.reservations.get(idempotency_key) {
+            if existing.amount_cents == amount_cents
+                && normalize_counterparty(&existing.counterparty) == normalize_counterparty(counterparty)
+                && existing.day_index == entry.state.day_index
+            {
+                return Decision {
+                    allowed: true,
+                    reason: reason::ALLOW,
+                };
+            }
+            return deny(reason::INVALID_AMOUNT);
+        }
+        if !rate_limit_ok(&mut entry.state, now_secs) {
+            return deny(reason::RATE_LIMITED);
+        }
+        let decision = evaluate_with_approvals(
+            &entry.policy,
+            &mut entry.state,
+            &mut entry.approvals,
+            amount_cents,
+            counterparty,
+            now_secs,
+            false,
+        );
+        if decision.allowed {
+            entry.state.reserved_today_cents += amount_cents;
+            *entry
+                .state
+                .per_counterparty_today
+                .entry(normalize_counterparty(counterparty))
+                .or_insert(0) += amount_cents;
+            entry.reservations.insert(
+                idempotency_key.to_string(),
+                Reservation {
+                    amount_cents,
+                    counterparty: counterparty.to_string(),
+                    day_index: entry.state.day_index,
+                    committed: false,
+                },
+            );
+        }
+        decision
+    }
+
+    /// Mark a reserved payment as paid: the hold becomes final spend.
+    pub fn commit(&mut self, calling_user_did: &str, idempotency_key: &str) -> Decision {
+        let entry = match self.entries.get_mut(calling_user_did) {
+            Some(e) => e,
+            None => return deny(reason::NO_POLICY),
+        };
+        match entry.reservations.get_mut(idempotency_key) {
+            Some(r) if !r.committed => {
+                r.committed = true;
+                entry.state.reserved_today_cents =
+                    entry.state.reserved_today_cents.saturating_sub(r.amount_cents);
+                entry.state.spent_today_cents += r.amount_cents;
+                Decision {
+                    allowed: true,
+                    reason: reason::ALLOW,
+                }
+            }
+            Some(_) => Decision {
+                allowed: true,
+                reason: reason::ALLOW,
+            },
+            None => deny(reason::RESERVATION_NOT_FOUND),
+        }
+    }
+
+    /// Release a reserved payment that failed: the hold is returned.
+    pub fn release(&mut self, calling_user_did: &str, idempotency_key: &str) -> Decision {
+        let entry = match self.entries.get_mut(calling_user_did) {
+            Some(e) => e,
+            None => return deny(reason::NO_POLICY),
+        };
+        match entry.reservations.remove(idempotency_key) {
+            Some(r) if !r.committed => {
+                entry.state.reserved_today_cents =
+                    entry.state.reserved_today_cents.saturating_sub(r.amount_cents);
+                if let Some(total) = entry
+                    .state
+                    .per_counterparty_today
+                    .get_mut(&normalize_counterparty(&r.counterparty))
+                {
+                    *total = total.saturating_sub(r.amount_cents);
+                }
+                Decision {
+                    allowed: true,
+                    reason: reason::ALLOW,
+                }
+            }
+            Some(r) => {
+                // Already committed: spend is final, release is a no-op deny.
+                entry.reservations.insert(idempotency_key.to_string(), r);
+                deny(reason::RESERVATION_NOT_FOUND)
+            }
+            None => deny(reason::RESERVATION_NOT_FOUND),
+        }
     }
 }
 
@@ -236,6 +584,8 @@ mod tests {
             daily_cap_cents: 12_000,          // $120.00
             approval_threshold_cents: 4_000,  // $40.00
             allowlist: vec!["coffee-shop".into(), "bookstore".into()],
+            currency: "USD".into(),
+            per_counterparty_cap_cents: 0,
         }
     }
 
@@ -507,5 +857,116 @@ mod tests {
             v.check("did:t3n:alice", 4_500, "coffee-shop", DAY0 + 10),
             deny(reason::DAILY_CAP_EXCEEDED)
         );
+    }
+    #[test]
+    fn approval_allows_once_then_is_consumed() {
+        let mut v = Vault::new();
+        v.store("did:t3n:alice", false, policy()).unwrap();
+        assert_eq!(v.check("did:t3n:alice", 4_500, "coffee-shop", DAY0), deny(reason::APPROVAL_REQUIRED));
+        v.approve("did:t3n:alice", false, 4_500, "coffee-shop", DAY0 + 600, DAY0).unwrap();
+        assert!(v.check("did:t3n:alice", 4_500, "coffee-shop", DAY0 + 10).allowed);
+        // Consumed: the same payment needs a fresh approval.
+        assert_eq!(v.check("did:t3n:alice", 4_500, "coffee-shop", DAY0 + 20), deny(reason::APPROVAL_REQUIRED));
+    }
+
+    #[test]
+    fn approval_expiry_and_mismatch_do_not_allow() {
+        let mut v = Vault::new();
+        v.store("did:t3n:alice", false, policy()).unwrap();
+        v.approve("did:t3n:alice", false, 4_500, "coffee-shop", DAY0 + 60, DAY0).unwrap();
+        // Wrong counterparty: approval does not transfer.
+        assert_eq!(v.check("did:t3n:alice", 4_500, "bookstore", DAY0 + 10), deny(reason::APPROVAL_REQUIRED));
+        // Expired: no longer usable.
+        assert_eq!(v.check("did:t3n:alice", 4_500, "coffee-shop", DAY0 + 61), deny(reason::APPROVAL_REQUIRED));
+        // Delegated callers cannot approve.
+        assert!(v.approve("did:t3n:alice", true, 4_500, "coffee-shop", DAY0 + 600, DAY0).is_err());
+    }
+
+    #[test]
+    fn reserve_commit_release_and_idempotent_retry() {
+        let mut v = Vault::new();
+        v.store("did:t3n:alice", false, policy()).unwrap();
+        assert!(v.reserve("did:t3n:alice", 4_000, "coffee-shop", "pay-1", DAY0).allowed);
+        // Retry with the same key: allowed again, but reserved only once.
+        assert!(v.reserve("did:t3n:alice", 4_000, "coffee-shop", "pay-1", DAY0 + 1).allowed);
+        // Same key, different amount: rejected.
+        assert_eq!(v.reserve("did:t3n:alice", 3_000, "coffee-shop", "pay-1", DAY0 + 2), deny(reason::INVALID_AMOUNT));
+        // Payment failed: release returns the hold.
+        assert!(v.release("did:t3n:alice", "pay-1").allowed);
+        // Reserve again and commit: spend becomes final.
+        assert!(v.reserve("did:t3n:alice", 4_000, "coffee-shop", "pay-2", DAY0 + 3).allowed);
+        assert!(v.commit("did:t3n:alice", "pay-2").allowed);
+        // Committed reservations cannot be released.
+        assert_eq!(v.release("did:t3n:alice", "pay-2"), deny(reason::RESERVATION_NOT_FOUND));
+        // Two more $40 payments fit ($120 cap); the next does not, proving
+        // the committed $40 counted exactly once.
+        assert!(v.check("did:t3n:alice", 4_000, "coffee-shop", DAY0 + 4).allowed);
+        assert!(v.check("did:t3n:alice", 4_000, "coffee-shop", DAY0 + 5).allowed);
+        assert_eq!(v.check("did:t3n:alice", 100, "coffee-shop", DAY0 + 6), deny(reason::DAILY_CAP_EXCEEDED));
+    }
+
+    #[test]
+    fn forget_then_store_keeps_daily_counter() {
+        let mut v = Vault::new();
+        v.store("did:t3n:alice", false, policy()).unwrap();
+        for i in 0..3 {
+            assert!(v.check("did:t3n:alice", 4_000, "coffee-shop", DAY0 + i).allowed);
+        }
+        assert_eq!(v.forget("did:t3n:alice", false), Ok(true));
+        v.store("did:t3n:alice", false, policy()).unwrap();
+        // Tombstone applied: today's $120 is still spent.
+        assert_eq!(v.check("did:t3n:alice", 100, "coffee-shop", DAY0 + 10), deny(reason::DAILY_CAP_EXCEEDED));
+        // Next day the tombstone has rolled over.
+        assert!(v.check("did:t3n:alice", 100, "coffee-shop", DAY0 + SECONDS_PER_DAY).allowed);
+    }
+
+    #[test]
+    fn backwards_clock_does_not_reset_counter() {
+        let mut v = Vault::new();
+        v.store("did:t3n:alice", false, policy()).unwrap();
+        for i in 0..3 {
+            assert!(v.check("did:t3n:alice", 4_000, "coffee-shop", DAY0 + i).allowed);
+        }
+        // Clock jumps back a day: counters must not reset.
+        assert_eq!(v.check("did:t3n:alice", 100, "coffee-shop", DAY0 - SECONDS_PER_DAY), deny(reason::DAILY_CAP_EXCEEDED));
+    }
+
+    #[test]
+    fn evm_allowlist_normalizes_case_and_limit_enforced() {
+        let mut v = Vault::new();
+        let mut p = policy();
+        p.allowlist = vec!["0xAbC000000000000000000000000000000000dEaD".into()];
+        v.store("did:t3n:alice", false, p).unwrap();
+        assert!(v.check("did:t3n:alice", 100, "0xabc000000000000000000000000000000000dead", DAY0).allowed);
+        assert_eq!(v.check("did:t3n:alice", 100, "0xabc000000000000000000000000000000000beef", DAY0), deny(reason::COUNTERPARTY_NOT_ALLOWED));
+        // Non-EVM entries stay case-sensitive.
+        let mut p2 = policy();
+        p2.allowlist = vec!["Coffee-Shop".into()];
+        v.store("did:t3n:bob", false, p2).unwrap();
+        assert_eq!(v.check("did:t3n:bob", 100, "coffee-shop", DAY0), deny(reason::COUNTERPARTY_NOT_ALLOWED));
+        // Oversized allowlist rejected.
+        let mut p3 = policy();
+        p3.allowlist = (0..=MAX_ALLOWLIST_ENTRIES).map(|i| format!("cp-{i}")).collect();
+        assert!(v.store("did:t3n:carol", false, p3).is_err());
+    }
+
+    #[test]
+    fn per_counterparty_cap_and_rate_limit() {
+        let mut v = Vault::new();
+        let mut p = policy();
+        p.per_counterparty_cap_cents = 5_000;
+        v.store("did:t3n:alice", false, p).unwrap();
+        assert!(v.check("did:t3n:alice", 4_000, "coffee-shop", DAY0).allowed);
+        assert_eq!(v.check("did:t3n:alice", 2_000, "coffee-shop", DAY0 + 1), deny(reason::DAILY_CAP_EXCEEDED));
+        assert!(v.check("did:t3n:alice", 2_000, "bookstore", DAY0 + 2).allowed);
+        // Rate limit: exhaust the window with denied probes, then RATE_LIMITED.
+        let mut v2 = Vault::new();
+        v2.store("did:t3n:alice", false, policy()).unwrap();
+        for _ in 0..MAX_CHECKS_PER_WINDOW {
+            v2.check("did:t3n:alice", 100, "casino", DAY0);
+        }
+        assert_eq!(v2.check("did:t3n:alice", 100, "coffee-shop", DAY0), deny(reason::RATE_LIMITED));
+        // Next window: checks flow again.
+        assert!(v2.check("did:t3n:alice", 100, "coffee-shop", DAY0 + RATE_WINDOW_SECS).allowed);
     }
 }

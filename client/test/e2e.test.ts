@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LocalSpendGuard } from "../src/local-adapter.ts";
+import { readFileSync } from "node:fs";
 
 const DAY0 = 1_796_083_200; // 2026-12-01T00:00:00Z
 const POLICY = {
@@ -108,4 +109,44 @@ test("policies are isolated per DID and forget removes them", async () => {
     allowed: false,
     reason: "NO_POLICY",
   });
+});
+
+test("shared test vectors match the Rust contract", async () => {
+  const doc = JSON.parse(readFileSync(new URL("../../test-vectors.json", import.meta.url), "utf8"));
+  for (const c of doc.cases) {
+    const guard = new LocalSpendGuard(() => DAY0);
+    const did = "did:t3n:alice";
+    await guard.setPolicy(did, {
+      perTxCapCents: c.policy.per_tx_cap_cents,
+      dailyCapCents: c.policy.daily_cap_cents,
+      approvalThresholdCents: c.policy.approval_threshold_cents,
+      allowlist: c.policy.allowlist,
+      currency: c.policy.currency,
+      perCounterpartyCapCents: c.policy.per_counterparty_cap_cents,
+    });
+    for (const step of c.steps) {
+      let decision;
+      if (step.op === "check") decision = await guard.checkSpend(did, step.amount_cents, step.counterparty);
+      else if (step.op === "approve") {
+        await guard.approvePayment(did, step.amount_cents, step.counterparty, DAY0 + step.expires_in_secs);
+        continue;
+      } else if (step.op === "reserve") decision = await guard.reserveSpend(did, step.amount_cents, step.counterparty, step.key);
+      else if (step.op === "commit") decision = await guard.commitSpend(did, step.key);
+      else if (step.op === "release") decision = await guard.releaseSpend(did, step.key);
+      assert.deepEqual(decision, step.expect, `case ${c.name}`);
+    }
+  }
+});
+
+test("forget+store keeps the daily counter; backwards clock does not reset", async () => {
+  let now = DAY0;
+  const guard = new LocalSpendGuard(() => now);
+  const did = "did:t3n:alice";
+  await guard.setPolicy(did, POLICY);
+  for (let i = 0; i < 3; i++) assert.equal((await guard.checkSpend(did, 4_000, "coffee-shop")).allowed, true);
+  await guard.forgetPolicy(did);
+  await guard.setPolicy(did, POLICY);
+  assert.deepEqual(await guard.checkSpend(did, 100, "coffee-shop"), { allowed: false, reason: "DAILY_CAP_EXCEEDED" });
+  now = DAY0 - 86_400;
+  assert.deepEqual(await guard.checkSpend(did, 100, "coffee-shop"), { allowed: false, reason: "DAILY_CAP_EXCEEDED" });
 });

@@ -29,10 +29,25 @@ interface contracts {
 
   // Ask whether a payment is allowed. Returns only
   // { "allowed": bool, "reason": string } — policy values never leave
-  // the enclave. An allowed check records the spend atomically.
+  // the enclave. An allowed check records the spend in the same call;
+  // reserve/commit/release is the retry-safe path for real payments.
   check: func(req: generic-input) -> result<list<u8>, string>;
 
-  // Delete the calling user's policy and spend counters.
-  // Refused for delegated (agent) calls.
+  // Grant a one-time approval for a specific payment above the approval
+  // threshold, with an expiry. Refused for delegated (agent) calls.
+  approve: func(req: generic-input) -> result<list<u8>, string>;
+
+  // Reserve allowance for a payment under an idempotency key. Retries
+  // with the same key do not reserve twice.
+  reserve: func(req: generic-input) -> result<list<u8>, string>;
+
+  // Mark a reserved payment as paid (hold becomes final spend).
+  commit: func(req: generic-input) -> result<list<u8>, string>;
+
+  // Release a reserved payment's hold after a failed payment.
+  release: func(req: generic-input) -> result<list<u8>, string>;
+
+  // Delete the calling user's policy. Today's counters survive as a
+  // tombstone until rollover. Refused for delegated (agent) calls.
   forget: func(req: generic-input) -> result<list<u8>, string>;
 }

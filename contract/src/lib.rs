@@ -15,7 +15,8 @@ extern crate alloc;
 
 pub mod logic;
 
-use logic::{Decision, Policy, SpendState, Vault, VaultEntry};
+use logic::{Approval, Decision, Policy, Reservation, SpendState, Tombstone, Vault, VaultEntry};
+use std::collections::HashMap;
 
 /// Who is calling, as reported by the host's `tenant-context` interface.
 /// On T3N: `calling_user_did` is the data owner (the user, or the customer
@@ -33,102 +34,59 @@ pub struct CallerContext {
 // Minimal JSON readers for the fixed input shapes.
 // ---------------------------------------------------------------------------
 
-fn find_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = json[start..].trim_start();
-    rest.strip_prefix(':').map(str::trim_start)
+fn parse_json(input: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(input).map_err(|_| "input must be valid JSON".to_string())
 }
 
-fn read_u64(json: &str, key: &str) -> Result<u64, String> {
-    let rest = find_key(json, key).ok_or_else(|| format!("missing field: {key}"))?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return Err(format!("field must be a non-negative integer: {key}"));
+fn field<'a>(value: &'a serde_json::Value, key: &str) -> Result<&'a serde_json::Value, String> {
+    value
+        .get(key)
+        .ok_or_else(|| format!("missing field: {key}"))
+}
+
+fn read_u64(value: &serde_json::Value, key: &str) -> Result<u64, String> {
+    field(value, key)?
+        .as_u64()
+        .ok_or_else(|| format!("field must be a non-negative integer: {key}"))
+}
+
+fn read_u64_opt(value: &serde_json::Value, key: &str, default: u64) -> Result<u64, String> {
+    match value.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("field must be a non-negative integer: {key}")),
     }
-    digits
-        .parse::<u64>()
-        .map_err(|_| format!("field out of range: {key}"))
 }
 
-fn read_u64_opt(json: &str, key: &str, default: u64) -> Result<u64, String> {
-    if find_key(json, key).is_none() {
-        return Ok(default);
+fn read_string(value: &serde_json::Value, key: &str) -> Result<String, String> {
+    field(value, key)?
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("field must be a string: {key}"))
+}
+
+fn read_string_opt(value: &serde_json::Value, key: &str, default: &str) -> Result<String, String> {
+    match value.get(key) {
+        None => Ok(default.to_string()),
+        Some(v) => v
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("field must be a string: {key}")),
     }
-    read_u64(json, key)
 }
 
-fn read_string(json: &str, key: &str) -> Result<String, String> {
-    let rest = find_key(json, key).ok_or_else(|| format!("missing field: {key}"))?;
-    let rest = rest
-        .strip_prefix('"')
-        .ok_or_else(|| format!("field must be a string: {key}"))?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    loop {
-        match chars.next() {
-            None => return Err(format!("unterminated string: {key}")),
-            Some('"') => break,
-            Some('\\') => match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('/') => out.push('/'),
-                _ => return Err(format!("unsupported escape in string: {key}")),
-            },
-            Some(c) => out.push(c),
-        }
-    }
-    Ok(out)
-}
-
-fn read_string_array(json: &str, key: &str) -> Result<Vec<String>, String> {
-    let rest = find_key(json, key).ok_or_else(|| format!("missing field: {key}"))?;
-    let rest = rest
-        .strip_prefix('[')
+fn read_string_array(value: &serde_json::Value, key: &str) -> Result<Vec<String>, String> {
+    let arr = field(value, key)?
+        .as_array()
         .ok_or_else(|| format!("field must be an array: {key}"))?;
-    let end = rest.find(']').ok_or_else(|| format!("unterminated array: {key}"))?;
-    let inner = &rest[..end];
-    let mut out = Vec::new();
-    let mut i = 0;
-    let bytes = inner.as_bytes();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                let mut s = String::new();
-                i += 1;
-                loop {
-                    if i >= bytes.len() {
-                        return Err(format!("unterminated string in array: {key}"));
-                    }
-                    match bytes[i] {
-                        b'"' => {
-                            i += 1;
-                            break;
-                        }
-                        b'\\' => {
-                            i += 1;
-                            if i >= bytes.len() {
-                                return Err(format!("unterminated escape in array: {key}"));
-                            }
-                            s.push(bytes[i] as char);
-                            i += 1;
-                        }
-                        b => {
-                            s.push(b as char);
-                            i += 1;
-                        }
-                    }
-                }
-                out.push(s);
-            }
-            b',' | b' ' | b'\t' | b'\n' | b'\r' => i += 1,
-            _ => return Err(format!("array must contain only strings: {key}")),
-        }
-    }
-    Ok(out)
+    arr.iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("array must contain only strings: {key}"))
+        })
+        .collect()
 }
 
 fn json_escape(s: &str) -> String {
@@ -147,47 +105,173 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn parse_policy(input: &str) -> Result<Policy, String> {
+fn policy_from_value(value: &serde_json::Value) -> Result<Policy, String> {
     Ok(Policy {
-        per_tx_cap_cents: read_u64(input, "per_tx_cap_cents")?,
-        daily_cap_cents: read_u64(input, "daily_cap_cents")?,
-        approval_threshold_cents: read_u64_opt(input, "approval_threshold_cents", u64::MAX)?,
-        allowlist: read_string_array(input, "allowlist")?,
+        per_tx_cap_cents: read_u64(value, "per_tx_cap_cents")?,
+        daily_cap_cents: read_u64(value, "daily_cap_cents")?,
+        approval_threshold_cents: read_u64_opt(value, "approval_threshold_cents", u64::MAX)?,
+        allowlist: read_string_array(value, "allowlist")?,
+        currency: read_string_opt(value, "currency", "USD")?,
+        per_counterparty_cap_cents: read_u64_opt(value, "per_counterparty_cap_cents", 0)?,
     })
+}
+
+fn parse_policy(input: &str) -> Result<Policy, String> {
+    policy_from_value(&parse_json(input)?)
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn serialize_entry(entry: &VaultEntry) -> Vec<u8> {
-    let allowlist = entry
-        .policy
-        .allowlist
+    let approvals: Vec<serde_json::Value> = entry
+        .approvals
         .iter()
-        .map(|item| format!("\"{}\"", json_escape(item)))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{{\"per_tx_cap_cents\":{},\"daily_cap_cents\":{},\"approval_threshold_cents\":{},\"allowlist\":[{}],\"day_index\":{},\"spent_today_cents\":{}}}",
-        entry.policy.per_tx_cap_cents,
-        entry.policy.daily_cap_cents,
-        entry.policy.approval_threshold_cents,
-        allowlist,
-        entry.state.day_index,
-        entry.state.spent_today_cents,
-    )
+        .map(|a| {
+            serde_json::json!({
+                "amount_cents": a.amount_cents,
+                "counterparty": a.counterparty,
+                "expires_at_secs": a.expires_at_secs,
+            })
+        })
+        .collect();
+    let reservations: Vec<serde_json::Value> = entry
+        .reservations
+        .iter()
+        .map(|(key, r)| {
+            serde_json::json!({
+                "key": key,
+                "amount_cents": r.amount_cents,
+                "counterparty": r.counterparty,
+                "day_index": r.day_index,
+                "committed": r.committed,
+            })
+        })
+        .collect();
+    let per_counterparty: serde_json::Map<String, serde_json::Value> = entry
+        .state
+        .per_counterparty_today
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+        .collect();
+    serde_json::json!({
+        "per_tx_cap_cents": entry.policy.per_tx_cap_cents,
+        "daily_cap_cents": entry.policy.daily_cap_cents,
+        "approval_threshold_cents": entry.policy.approval_threshold_cents,
+        "allowlist": entry.policy.allowlist,
+        "currency": entry.policy.currency,
+        "per_counterparty_cap_cents": entry.policy.per_counterparty_cap_cents,
+        "day_index": entry.state.day_index,
+        "spent_today_cents": entry.state.spent_today_cents,
+        "reserved_today_cents": entry.state.reserved_today_cents,
+        "per_counterparty_today": per_counterparty,
+        "window_start_secs": entry.state.window_start_secs,
+        "window_checks": entry.state.window_checks,
+        "approvals": approvals,
+        "reservations": reservations,
+    })
+    .to_string()
     .into_bytes()
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn serialize_tombstone(tombstone: &Tombstone) -> Vec<u8> {
+    let per_counterparty: serde_json::Map<String, serde_json::Value> = tombstone
+        .per_counterparty_today
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+        .collect();
+    serde_json::json!({
+        "tombstone_day_index": tombstone.day_index,
+        "tombstone_spent_today_cents": tombstone.spent_today_cents,
+        "tombstone_per_counterparty_today": per_counterparty,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn parse_tombstone(bytes: &[u8]) -> Option<Tombstone> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let day_index = value.get("tombstone_day_index")?.as_u64()?;
+    let per_counterparty_today = value
+        .get("tombstone_per_counterparty_today")
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n)))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Tombstone {
+        day_index,
+        spent_today_cents: value
+            .get("tombstone_spent_today_cents")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        per_counterparty_today,
+    })
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn parse_entry(bytes: &[u8]) -> Result<VaultEntry, String> {
     let input = std::str::from_utf8(bytes).map_err(|_| "stored policy must be UTF-8 JSON".to_string())?;
-    let policy = parse_policy(input)?;
+    let value = parse_json(input)?;
+    let policy = policy_from_value(&value)?;
     policy.validate().map_err(str::to_string)?;
+    let per_counterparty_today: HashMap<String, u64> = value
+        .get("per_counterparty_today")
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let approvals = value
+        .get("approvals")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    Some(Approval {
+                        amount_cents: a.get("amount_cents")?.as_u64()?,
+                        counterparty: a.get("counterparty")?.as_str()?.to_string(),
+                        expires_at_secs: a.get("expires_at_secs")?.as_u64()?,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let reservations = value
+        .get("reservations")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    Some((
+                        r.get("key")?.as_str()?.to_string(),
+                        Reservation {
+                            amount_cents: r.get("amount_cents")?.as_u64()?,
+                            counterparty: r.get("counterparty")?.as_str()?.to_string(),
+                            day_index: r.get("day_index")?.as_u64()?,
+                            committed: r.get("committed")?.as_bool()?,
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(VaultEntry {
         policy,
         state: SpendState {
-            day_index: read_u64_opt(input, "day_index", 0)?,
-            spent_today_cents: read_u64_opt(input, "spent_today_cents", 0)?,
+            day_index: read_u64_opt(&value, "day_index", 0)?,
+            spent_today_cents: read_u64_opt(&value, "spent_today_cents", 0)?,
+            reserved_today_cents: read_u64_opt(&value, "reserved_today_cents", 0)?,
+            per_counterparty_today,
+            window_start_secs: read_u64_opt(&value, "window_start_secs", 0)?,
+            window_checks: read_u64_opt(&value, "window_checks", 0)? as u32,
         },
+        approvals,
+        reservations,
     })
 }
 
@@ -217,14 +301,71 @@ pub fn store(vault: &mut Vault, caller: &CallerContext, input: &[u8]) -> Result<
 /// `check` — answer allow/deny for one payment. Returns only the decision.
 pub fn check(vault: &mut Vault, caller: &CallerContext, input: &[u8]) -> Result<Vec<u8>, String> {
     let input = std::str::from_utf8(input).map_err(|_| "input must be UTF-8 JSON".to_string())?;
-    let amount_cents = read_u64(input, "amount_cents")?;
-    let counterparty = read_string(input, "counterparty")?;
+    let value = parse_json(input)?;
+    let amount_cents = read_u64(&value, "amount_cents")?;
+    let counterparty = read_string(&value, "counterparty")?;
     let decision = vault.check(
         &caller.calling_user_did,
         amount_cents,
         &counterparty,
         caller.now_secs,
     );
+    Ok(decision_json(&decision).into_bytes())
+}
+
+/// `approve` — the user grants a one-time approval for a specific payment
+/// above the threshold. Refused for delegated calls.
+pub fn approve(vault: &mut Vault, caller: &CallerContext, input: &[u8]) -> Result<Vec<u8>, String> {
+    let input = std::str::from_utf8(input).map_err(|_| "input must be UTF-8 JSON".to_string())?;
+    let value = parse_json(input)?;
+    let amount_cents = read_u64(&value, "amount_cents")?;
+    let counterparty = read_string(&value, "counterparty")?;
+    let expires_at_secs = read_u64(&value, "expires_at_secs")?;
+    vault
+        .approve(
+            &caller.calling_user_did,
+            caller.is_delegated,
+            amount_cents,
+            &counterparty,
+            expires_at_secs,
+            caller.now_secs,
+        )
+        .map_err(str::to_string)?;
+    Ok(b"{\"approved\":true}".to_vec())
+}
+
+/// `reserve` — hold allowance for a payment under an idempotency key.
+pub fn reserve(vault: &mut Vault, caller: &CallerContext, input: &[u8]) -> Result<Vec<u8>, String> {
+    let input = std::str::from_utf8(input).map_err(|_| "input must be UTF-8 JSON".to_string())?;
+    let value = parse_json(input)?;
+    let amount_cents = read_u64(&value, "amount_cents")?;
+    let counterparty = read_string(&value, "counterparty")?;
+    let key = read_string(&value, "idempotency_key")?;
+    let decision = vault.reserve(
+        &caller.calling_user_did,
+        amount_cents,
+        &counterparty,
+        &key,
+        caller.now_secs,
+    );
+    Ok(decision_json(&decision).into_bytes())
+}
+
+/// `commit` — mark a reserved payment as paid.
+pub fn commit(vault: &mut Vault, caller: &CallerContext, input: &[u8]) -> Result<Vec<u8>, String> {
+    let input = std::str::from_utf8(input).map_err(|_| "input must be UTF-8 JSON".to_string())?;
+    let value = parse_json(input)?;
+    let key = read_string(&value, "idempotency_key")?;
+    let decision = vault.commit(&caller.calling_user_did, &key);
+    Ok(decision_json(&decision).into_bytes())
+}
+
+/// `release` — return a reserved payment's hold after a failed payment.
+pub fn release(vault: &mut Vault, caller: &CallerContext, input: &[u8]) -> Result<Vec<u8>, String> {
+    let input = std::str::from_utf8(input).map_err(|_| "input must be UTF-8 JSON".to_string())?;
+    let value = parse_json(input)?;
+    let key = read_string(&value, "idempotency_key")?;
+    let decision = vault.release(&caller.calling_user_did, &key);
     Ok(decision_json(&decision).into_bytes())
 }
 
@@ -248,7 +389,7 @@ mod guest {
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
 
-    use super::{parse_entry, serialize_entry, CallerContext, Vault};
+    use super::{parse_entry, parse_tombstone, serialize_entry, serialize_tombstone, CallerContext, Vault};
 
     wit_bindgen::generate!({
         world: "agent-spend-guard",
@@ -304,6 +445,9 @@ mod guest {
     fn load_vault(map: &str, key: &str) -> Result<Vault, String> {
         match kv_store::get(map, key.as_bytes())? {
             Some(bytes) => {
+                if let Some(tombstone) = parse_tombstone(&bytes) {
+                    return Ok(Vault::with_tombstone(key, tombstone));
+                }
                 let entry = parse_entry(&bytes)
                     .map_err(|_| "stored policy could not be read".to_string())?;
                 Ok(Vault::with_entry(key, entry))
@@ -315,6 +459,8 @@ mod guest {
     fn save_vault(map: &str, key: &str, vault: &Vault) -> Result<(), String> {
         if let Some(entry) = vault.entry_for(key) {
             kv_store::put(map, key.as_bytes(), &serialize_entry(&entry))?;
+        } else if let Some(tombstone) = vault.tombstone_for(key) {
+            kv_store::put(map, key.as_bytes(), &serialize_tombstone(&tombstone))?;
         }
         Ok(())
     }
@@ -344,16 +490,54 @@ mod guest {
             Ok(out)
         }
 
+        fn approve(req: GenericInput) -> Result<Vec<u8>, String> {
+            let (key, caller) = caller()?;
+            let map = vault_map();
+            let mut vault = load_vault(&map, &key)?;
+            let out = super::approve(&mut vault, &caller, input(&req)?)?;
+            save_vault(&map, &key, &vault)?;
+            logging::info("approve: one-time approval stored")?;
+            Ok(out)
+        }
+
+        fn reserve(req: GenericInput) -> Result<Vec<u8>, String> {
+            let (key, caller) = caller()?;
+            let map = vault_map();
+            let mut vault = load_vault(&map, &key)?;
+            let out = super::reserve(&mut vault, &caller, input(&req)?)?;
+            save_vault(&map, &key, &vault)?;
+            logging::info("reserve: spend decision returned")?;
+            Ok(out)
+        }
+
+        fn commit(req: GenericInput) -> Result<Vec<u8>, String> {
+            let (key, caller) = caller()?;
+            let map = vault_map();
+            let mut vault = load_vault(&map, &key)?;
+            let out = super::commit(&mut vault, &caller, input(&req)?)?;
+            save_vault(&map, &key, &vault)?;
+            logging::info("commit: reservation settled")?;
+            Ok(out)
+        }
+
+        fn release(req: GenericInput) -> Result<Vec<u8>, String> {
+            let (key, caller) = caller()?;
+            let map = vault_map();
+            let mut vault = load_vault(&map, &key)?;
+            let out = super::release(&mut vault, &caller, input(&req)?)?;
+            save_vault(&map, &key, &vault)?;
+            logging::info("release: reservation settled")?;
+            Ok(out)
+        }
+
         fn forget(req: GenericInput) -> Result<Vec<u8>, String> {
             let _ = req;
             let (key, caller) = caller()?;
             let map = vault_map();
             let mut vault = load_vault(&map, &key)?;
-            let existed = vault.entry_for(&key).is_some();
             let out = super::forget(&mut vault, &caller, b"{}")?;
-            if existed {
-                kv_store::delete(&map, key.as_bytes())?;
-            }
+            // Persist the tombstone so forget+store cannot reset today.
+            save_vault(&map, &key, &vault)?;
             logging::info("forget: spend policy deleted")?;
             Ok(out)
         }
@@ -536,5 +720,93 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, br#"{"allowed":true,"reason":"ALLOW"}"#);
+    }
+    #[test]
+    fn parser_handles_keys_inside_strings_and_brackets() {
+        let mut v = Vault::new();
+        // A counterparty literally containing a fake key and a bracket.
+        store(
+            &mut v,
+            &user(),
+            br#"{"per_tx_cap_cents": 5000, "daily_cap_cents": 12000, "allowlist": ["a]b", "x \"amount_cents\": 99999", "caf\u00e9"]}"#,
+        )
+        .unwrap();
+        let out = check(
+            &mut v,
+            &agent_for_alice(),
+            br#"{"amount_cents": 100, "counterparty": "a]b"}"#,
+        )
+        .unwrap();
+        assert_eq!(out, br#"{"allowed":true,"reason":"ALLOW"}"#);
+        // The fake key inside the allowlist string must not shadow the real amount.
+        let out = check(
+            &mut v,
+            &agent_for_alice(),
+            br#"{"amount_cents": 100, "counterparty": "caf\u00e9"}"#,
+        )
+        .unwrap();
+        assert_eq!(out, br#"{"allowed":true,"reason":"ALLOW"}"#);
+    }
+
+    #[test]
+    fn approve_reserve_commit_flow_over_json() {
+        let mut v = Vault::new();
+        store(&mut v, &user(), POLICY_JSON).unwrap();
+        // $45 needs approval; user approves once.
+        approve(
+            &mut v,
+            &user(),
+            format!(r#"{{"amount_cents": 4500, "counterparty": "coffee-shop", "expires_at_secs": {}}}"#, DAY0 + 600).as_bytes(),
+        )
+        .unwrap();
+        let out = reserve(
+            &mut v,
+            &agent_for_alice(),
+            br#"{"amount_cents": 4500, "counterparty": "coffee-shop", "idempotency_key": "p1"}"#,
+        )
+        .unwrap();
+        assert_eq!(out, br#"{"allowed":true,"reason":"ALLOW"}"#);
+        // Retry: same key, no double reserve.
+        let out = reserve(
+            &mut v,
+            &agent_for_alice(),
+            br#"{"amount_cents": 4500, "counterparty": "coffee-shop", "idempotency_key": "p1"}"#,
+        )
+        .unwrap();
+        assert_eq!(out, br#"{"allowed":true,"reason":"ALLOW"}"#);
+        let out = commit(&mut v, &agent_for_alice(), br#"{"idempotency_key": "p1"}"#).unwrap();
+        assert_eq!(out, br#"{"allowed":true,"reason":"ALLOW"}"#);
+        // $45 spent; $75 remains: a $40 check passes, another $40 does not.
+        let out = check(&mut v, &agent_for_alice(), br#"{"amount_cents": 4000, "counterparty": "bookstore"}"#).unwrap();
+        assert_eq!(out, br#"{"allowed":true,"reason":"ALLOW"}"#);
+        let out = check(&mut v, &agent_for_alice(), br#"{"amount_cents": 4000, "counterparty": "bookstore"}"#).unwrap();
+        assert_eq!(out, br#"{"allowed":false,"reason":"DAILY_CAP_EXCEEDED"}"#);
+    }
+    #[test]
+    fn shared_test_vectors_match() {
+        let raw = include_str!("../../test-vectors.json");
+        let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+        for case in doc["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut v = Vault::new();
+            let policy = policy_from_value(&case["policy"]).unwrap();
+            v.store("did:t3n:alice", false, policy).unwrap();
+            let mut now = DAY0;
+            for step in case["steps"].as_array().unwrap() {
+                let decision = match step["op"].as_str().unwrap() {
+                    "check" => v.check("did:t3n:alice", step["amount_cents"].as_u64().unwrap(), step["counterparty"].as_str().unwrap(), now),
+                    "approve" => {
+                        v.approve("did:t3n:alice", false, step["amount_cents"].as_u64().unwrap(), step["counterparty"].as_str().unwrap(), now + step["expires_in_secs"].as_u64().unwrap(), now).unwrap();
+                        continue;
+                    }
+                    "reserve" => v.reserve("did:t3n:alice", step["amount_cents"].as_u64().unwrap(), step["counterparty"].as_str().unwrap(), step["key"].as_str().unwrap(), now),
+                    "commit" => v.commit("did:t3n:alice", step["key"].as_str().unwrap()),
+                    "release" => v.release("did:t3n:alice", step["key"].as_str().unwrap()),
+                    other => panic!("unknown op {other}"),
+                };
+                assert_eq!(decision.allowed, step["expect"]["allowed"].as_bool().unwrap(), "case {name}");
+                assert_eq!(decision.reason, step["expect"]["reason"].as_str().unwrap(), "case {name}");
+            }
+        }
     }
 }

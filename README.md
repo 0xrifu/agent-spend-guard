@@ -25,7 +25,7 @@ User ──store(policy)──▶ TEE contract (enclave)     Agent ──check(a
                               │  kv: z:<tid>:vault        │  reads only calling_user_did's record
                               │  keyed by hex(DID)        │  returns {allowed, reason} only
                               ▼                           ▼
-                        policy + daily counters     ALLOW → agent pays (spend recorded atomically)
+                        policy + daily counters     ALLOW → agent pays (spend recorded in the same call)
                                                     DENY  → agent stops, reason code shown
 ```
 
@@ -139,7 +139,7 @@ code supports it today:
    this contract; the contract only reads the host context it is given.
 3. **The agent calls `check`.** A delegated `check` reads exactly the
    granting user's record, evaluates the same rules, and — on ALLOW —
-   records the spend against that user's daily counter atomically. The
+   records the spend against that user's daily counter in the same call. The
    response is only `{allowed, reason}`; the agent learns nothing about
    caps, counters, or the allowlist. An agent delegated for a different
    user gets `NO_POLICY`, never another user's record. These behaviours
@@ -185,3 +185,35 @@ the platform-side per-DID credit metric.
 - Money is integer minor units end-to-end; cap arithmetic is overflow-checked.
 - The local adapter and web demo are mirrors for development, **not**
   security boundaries. The boundary is the T3N enclave.
+
+## Payment safety: approvals and reservations
+
+Payments above the approval threshold need a one-time user approval:
+`approve` stores an approval for a specific amount and counterparty with
+an expiry; a matching check or reserve consumes it exactly once.
+
+For real payments use `reserve` → pay → `commit` (or `release` on
+failure), keyed by an idempotency key. A reserve holds allowance without
+finalizing spend, retries with the same key never double-count, and a
+failed payment releases its hold instead of burning the daily allowance.
+Plain `check` remains check-and-record for simple flows.
+
+## Probing model and atomicity caveat
+
+Reason codes are an oracle: an agent can binary-search the per-tx cap and
+enumerate allowlist membership one check at a time. Checks and reserves
+are therefore rate-limited per DID (100 per 60-second window), which
+blunts probing without affecting normal payment rates. Policy values
+themselves are never returned.
+
+Counter updates are load-modify-save against the host kv-store inside
+one contract call. Their atomicity depends on the host's transaction
+semantics for a single call; this contract does not claim stronger
+atomicity than the host provides.
+
+## Roadmap
+
+Currency and per-counterparty daily caps are supported in the policy.
+Not yet: multi-currency conversion, approval notifications, and the
+delegated agent invoke path in the TypeScript client (the contract side
+already keys delegated checks to the granting user).

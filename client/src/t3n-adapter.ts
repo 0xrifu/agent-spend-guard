@@ -74,6 +74,10 @@ export class T3nSpendGuard implements SpendGuardClient {
         ? { approval_threshold_cents: policy.approvalThresholdCents }
         : {}),
       allowlist: policy.allowlist,
+      ...(policy.currency !== undefined ? { currency: policy.currency } : {}),
+      ...(policy.perCounterpartyCapCents !== undefined
+        ? { per_counterparty_cap_cents: policy.perCounterpartyCapCents }
+        : {}),
     });
     if (!out.stored) {
       throw new Error("store did not confirm the policy was saved");
@@ -94,6 +98,48 @@ export class T3nSpendGuard implements SpendGuardClient {
     if (decision.allowed) this.#traction.allows += 1;
     else this.#traction.denies += 1;
     return decision;
+  }
+
+  async approvePayment(
+    userDid: string,
+    amountCents: number,
+    counterparty: string,
+    expiresAtSecs: number,
+  ): Promise<void> {
+    const session = await this.#connect();
+    this.#assertOwnDid(session, userDid);
+    await this.#execute<{ approved: boolean }>("approve", {
+      amount_cents: amountCents,
+      counterparty,
+      expires_at_secs: expiresAtSecs,
+    });
+  }
+
+  async reserveSpend(
+    userDid: string,
+    amountCents: number,
+    counterparty: string,
+    idempotencyKey: string,
+  ): Promise<Decision> {
+    const session = await this.#connect();
+    this.#assertOwnDid(session, userDid);
+    return this.#execute<Decision>("reserve", {
+      amount_cents: amountCents,
+      counterparty,
+      idempotency_key: idempotencyKey,
+    });
+  }
+
+  async commitSpend(userDid: string, idempotencyKey: string): Promise<Decision> {
+    const session = await this.#connect();
+    this.#assertOwnDid(session, userDid);
+    return this.#execute<Decision>("commit", { idempotency_key: idempotencyKey });
+  }
+
+  async releaseSpend(userDid: string, idempotencyKey: string): Promise<Decision> {
+    const session = await this.#connect();
+    this.#assertOwnDid(session, userDid);
+    return this.#execute<Decision>("release", { idempotency_key: idempotencyKey });
   }
 
   async forgetPolicy(userDid: string): Promise<boolean> {

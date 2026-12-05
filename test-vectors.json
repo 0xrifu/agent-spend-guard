@@ -1,0 +1,54 @@
+{
+  "comment": "Shared decision vectors consumed by Rust tests and the TS mirror tests. Steps run in order against one fresh vault per case; now starts at 2026-12-01T00:00:00Z.",
+  "cases": [
+    {
+      "name": "basic allow and caps",
+      "policy": {"per_tx_cap_cents": 5000, "daily_cap_cents": 12000, "approval_threshold_cents": 4000, "allowlist": ["coffee-shop", "bookstore"]},
+      "steps": [
+        {"op": "check", "amount_cents": 1200, "counterparty": "coffee-shop", "expect": {"allowed": true, "reason": "ALLOW"}},
+        {"op": "check", "amount_cents": 100, "counterparty": "casino", "expect": {"allowed": false, "reason": "COUNTERPARTY_NOT_ALLOWED"}},
+        {"op": "check", "amount_cents": 5001, "counterparty": "bookstore", "expect": {"allowed": false, "reason": "PER_TX_CAP_EXCEEDED"}},
+        {"op": "check", "amount_cents": 4500, "counterparty": "bookstore", "expect": {"allowed": false, "reason": "APPROVAL_REQUIRED"}}
+      ]
+    },
+    {
+      "name": "approval consumed once",
+      "policy": {"per_tx_cap_cents": 5000, "daily_cap_cents": 12000, "approval_threshold_cents": 4000, "allowlist": ["coffee-shop"]},
+      "steps": [
+        {"op": "approve", "amount_cents": 4500, "counterparty": "coffee-shop", "expires_in_secs": 600},
+        {"op": "check", "amount_cents": 4500, "counterparty": "coffee-shop", "expect": {"allowed": true, "reason": "ALLOW"}},
+        {"op": "check", "amount_cents": 4500, "counterparty": "coffee-shop", "expect": {"allowed": false, "reason": "APPROVAL_REQUIRED"}}
+      ]
+    },
+    {
+      "name": "reserve commit counts once",
+      "policy": {"per_tx_cap_cents": 5000, "daily_cap_cents": 12000, "approval_threshold_cents": 4000, "allowlist": ["coffee-shop"]},
+      "steps": [
+        {"op": "reserve", "amount_cents": 4000, "counterparty": "coffee-shop", "key": "p1", "expect": {"allowed": true, "reason": "ALLOW"}},
+        {"op": "reserve", "amount_cents": 4000, "counterparty": "coffee-shop", "key": "p1", "expect": {"allowed": true, "reason": "ALLOW"}},
+        {"op": "commit", "key": "p1", "expect": {"allowed": true, "reason": "ALLOW"}},
+        {"op": "check", "amount_cents": 4000, "counterparty": "coffee-shop", "expect": {"allowed": true, "reason": "ALLOW"}},
+        {"op": "check", "amount_cents": 4000, "counterparty": "coffee-shop", "expect": {"allowed": true, "reason": "ALLOW"}},
+        {"op": "check", "amount_cents": 100, "counterparty": "coffee-shop", "expect": {"allowed": false, "reason": "DAILY_CAP_EXCEEDED"}}
+      ]
+    },
+    {
+      "name": "release returns the hold",
+      "policy": {"per_tx_cap_cents": 4000, "daily_cap_cents": 4000, "approval_threshold_cents": 4000, "allowlist": ["coffee-shop"]},
+      "steps": [
+        {"op": "reserve", "amount_cents": 4000, "counterparty": "coffee-shop", "key": "p1", "expect": {"allowed": true, "reason": "ALLOW"}},
+        {"op": "check", "amount_cents": 100, "counterparty": "coffee-shop", "expect": {"allowed": false, "reason": "DAILY_CAP_EXCEEDED"}},
+        {"op": "release", "key": "p1", "expect": {"allowed": true, "reason": "ALLOW"}},
+        {"op": "check", "amount_cents": 100, "counterparty": "coffee-shop", "expect": {"allowed": true, "reason": "ALLOW"}}
+      ]
+    },
+    {
+      "name": "evm allowlist case-insensitive",
+      "policy": {"per_tx_cap_cents": 5000, "daily_cap_cents": 12000, "allowlist": ["0xAbC000000000000000000000000000000000dEaD"]},
+      "steps": [
+        {"op": "check", "amount_cents": 100, "counterparty": "0xabc000000000000000000000000000000000dead", "expect": {"allowed": true, "reason": "ALLOW"}},
+        {"op": "check", "amount_cents": 100, "counterparty": "0xabc000000000000000000000000000000000beef", "expect": {"allowed": false, "reason": "COUNTERPARTY_NOT_ALLOWED"}}
+      ]
+    }
+  ]
+}
