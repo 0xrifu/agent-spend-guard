@@ -388,4 +388,124 @@ mod tests {
             deny(reason::DAILY_CAP_EXCEEDED)
         );
     }
+
+    #[test]
+    fn rollover_boundary_is_exactly_midnight_utc() {
+        let mut v = Vault::new();
+        v.store("did:t3n:alice", false, policy()).unwrap();
+        for i in 0..3 {
+            assert!(v.check("did:t3n:alice", 4_000, "coffee-shop", DAY0 + i).allowed);
+        }
+        // Last second of the same UTC day: still capped.
+        assert_eq!(
+            v.check("did:t3n:alice", 100, "coffee-shop", DAY0 + SECONDS_PER_DAY - 1),
+            deny(reason::DAILY_CAP_EXCEEDED)
+        );
+        // First second of the next UTC day: counter reset.
+        assert!(v.check("did:t3n:alice", 100, "coffee-shop", DAY0 + SECONDS_PER_DAY).allowed);
+    }
+
+    #[test]
+    fn multi_day_gap_resets_counter_once() {
+        let mut v = Vault::new();
+        v.store("did:t3n:alice", false, policy()).unwrap();
+        for i in 0..3 {
+            assert!(v.check("did:t3n:alice", 4_000, "coffee-shop", DAY0 + i).allowed);
+        }
+        // Five idle days later the allowance is one day's worth, not five:
+        // three $40 payments fit, the fourth does not.
+        let later = DAY0 + 5 * SECONDS_PER_DAY;
+        for i in 0..3 {
+            assert!(v.check("did:t3n:alice", 4_000, "coffee-shop", later + i).allowed);
+        }
+        assert_eq!(
+            v.check("did:t3n:alice", 100, "coffee-shop", later + 10),
+            deny(reason::DAILY_CAP_EXCEEDED)
+        );
+    }
+
+    #[test]
+    fn allowlist_matching_is_exact_and_case_sensitive() {
+        let mut v = Vault::new();
+        v.store("did:t3n:alice", false, policy()).unwrap();
+        for near_miss in ["Coffee-Shop", "coffee-shop ", " coffee-shop", "coffee", "coffee-shops", ""] {
+            assert_eq!(
+                v.check("did:t3n:alice", 100, near_miss, DAY0),
+                deny(reason::COUNTERPARTY_NOT_ALLOWED),
+                "near-miss {near_miss:?} must not match"
+            );
+        }
+        assert!(v.check("did:t3n:alice", 100, "coffee-shop", DAY0).allowed);
+    }
+
+    #[test]
+    fn empty_allowlist_denies_every_counterparty() {
+        let mut v = Vault::new();
+        let mut p = policy();
+        p.allowlist = Vec::new();
+        v.store("did:t3n:alice", false, p).unwrap();
+        assert_eq!(
+            v.check("did:t3n:alice", 100, "coffee-shop", DAY0),
+            deny(reason::COUNTERPARTY_NOT_ALLOWED)
+        );
+    }
+
+    #[test]
+    fn approval_threshold_boundary_and_zero_threshold() {
+        let mut v = Vault::new();
+        v.store("did:t3n:alice", false, policy()).unwrap();
+        // Exactly at the $40 threshold: allowed ("above" triggers approval).
+        assert!(v.check("did:t3n:alice", 4_000, "coffee-shop", DAY0).allowed);
+        // One cent above: approval required, and the denial records nothing,
+        // so a follow-up payment at the threshold still fits the daily cap.
+        assert_eq!(
+            v.check("did:t3n:alice", 4_001, "coffee-shop", DAY0 + 1),
+            deny(reason::APPROVAL_REQUIRED)
+        );
+        assert!(v.check("did:t3n:alice", 4_000, "coffee-shop", DAY0 + 2).allowed);
+
+        // A zero threshold means every positive payment needs approval.
+        let mut strict = policy();
+        strict.approval_threshold_cents = 0;
+        v.store("did:t3n:bob", false, strict).unwrap();
+        assert_eq!(
+            v.check("did:t3n:bob", 1, "coffee-shop", DAY0),
+            deny(reason::APPROVAL_REQUIRED)
+        );
+    }
+
+    #[test]
+    fn threshold_at_or_above_per_tx_cap_never_fires() {
+        let mut v = Vault::new();
+        let mut p = policy();
+        p.approval_threshold_cents = p.per_tx_cap_cents;
+        v.store("did:t3n:alice", false, p).unwrap();
+        // At the per-tx cap exactly: allowed, not approval-gated.
+        assert!(v.check("did:t3n:alice", 5_000, "coffee-shop", DAY0).allowed);
+        // Above it, the per-tx cap fires first.
+        assert_eq!(
+            v.check("did:t3n:alice", 5_001, "coffee-shop", DAY0 + 1),
+            deny(reason::PER_TX_CAP_EXCEEDED)
+        );
+    }
+
+    #[test]
+    fn rule_order_allowlist_before_caps_and_daily_before_approval() {
+        let mut v = Vault::new();
+        v.store("did:t3n:alice", false, policy()).unwrap();
+        // Off-allowlist AND over the per-tx cap: allowlist reason wins.
+        assert_eq!(
+            v.check("did:t3n:alice", 99_999, "casino", DAY0),
+            deny(reason::COUNTERPARTY_NOT_ALLOWED)
+        );
+        // Fill the daily cap, then an over-threshold payment reports the
+        // daily cap (checked first), not APPROVAL_REQUIRED.
+        for i in 0..3 {
+            assert!(v.check("did:t3n:alice", 4_000, "coffee-shop", DAY0 + i).allowed);
+        }
+        assert_eq!(
+            v.check("did:t3n:alice", 4_500, "coffee-shop", DAY0 + 10),
+            deny(reason::DAILY_CAP_EXCEEDED)
+        );
+    }
 }

@@ -3,6 +3,8 @@
 A privacy-preserving spending-policy guard for AI agents, built on the
 Terminal 3 (T3N) platform for the Build+Scale Agent Micro Grant.
 
+Repo: https://github.com/0xrifu/agent-spend-guard
+
 **The problem.** AI agents that can pay for things need limits — per-payment
 caps, daily budgets, merchant allowlists. But the limits themselves are
 sensitive: an agent (or anyone who compromises it) that can read your caps
@@ -111,13 +113,70 @@ forget against the live contract.
 
 Remaining work:
 
-1. **Agent grants** — wire member delegation so a real agent DID can call
-   `check` for its user, and fund the agent DID with its own test credits.
+1. **Agent grants (client side)** — the contract already handles delegated
+   calls (see "Agent-grants flow" below); the TypeScript client still needs
+   the member-delegation invoke path so a real agent DID can call `check`
+   for its user, funded with its own test credits.
 2. **Traction & visibility** — host the demo, invite real users (judging is
    80% traction: credits consumed across unique DIDs plus dashboard proof),
    post on X/Telegram tagging @terminal3io.
-3. **Submission** — public repo + 2–3 minute demo video + DoraHacks build
-   before 2026-12-24T15:59Z.
+3. **Submission** — build submitted on DoraHacks (Under Review); demo video
+   and visibility work continue before 2026-12-24T15:59Z.
+
+## Agent-grants flow
+
+How another builder's agent checks a payment on behalf of its user, as the
+code supports it today:
+
+1. **The user stores their own policy.** `store` runs in the user's own
+   authenticated session. The contract keys the record by the
+   host-reported `calling_user_did` (`tenant_context`), never by a DID in
+   the input, and refuses `store`/`forget` for delegated calls — an agent
+   can never set or delete its user's policy.
+2. **The platform grants the agent.** On T3N, a delegated call carries the
+   data owner's DID as `calling_user_did` with `is_delegated` true. That
+   grant is issued by the platform's member-delegation mechanism, outside
+   this contract; the contract only reads the host context it is given.
+3. **The agent calls `check`.** A delegated `check` reads exactly the
+   granting user's record, evaluates the same rules, and — on ALLOW —
+   records the spend against that user's daily counter atomically. The
+   response is only `{allowed, reason}`; the agent learns nothing about
+   caps, counters, or the allowlist. An agent delegated for a different
+   user gets `NO_POLICY`, never another user's record. These behaviours
+   are pinned by tests (`delegated_check_records_spend_on_the_users_counters`,
+   `delegated_check_cannot_reach_another_users_policy`).
+
+What is **not** wired yet: the TypeScript client's `T3nSpendGuard` is the
+user's own-session adapter and deliberately throws if asked to act for a
+different DID. The delegated invoke path (agent session + member grant)
+is the remaining client work in item 1 above; until it lands, external
+builders can exercise the delegated semantics locally through the Rust
+tests and the `LocalSpendGuard` mirror, and the live contract through
+their own authenticated session.
+
+## Traction: try it, and what counts
+
+External builders can try Agent Spend Guard three ways:
+
+- **Local, no credentials:** `./scripts/run-tests.sh` runs the contract
+  tests, the TypeScript e2e mirror, and the demo; `web/` is a static demo
+  of policy → check → decision.
+- **Live contract, own session:** claim a Terminal 3 DID and test credits,
+  then call `store`/`check`/`forget` on the deployed contract
+  (`z:f54a491debe13359d5399f5b53c7748e38f21f1d:spend-guard`, v0.1.0) from
+  your own authenticated session, or redeploy under your own tenant with
+  `client/src/deploy.ts`.
+- **Integration:** mirror the `SpendGuardClient` interface
+  (`client/src/types.ts`) — `setPolicy`, `checkSpend`, `forgetPolicy` —
+  and treat only `{allowed, reason}` as the contract surface.
+
+For the Build+Scale Agent Micro Grant, traction is judged on credits
+consumed across unique DIDs plus dashboard proof (80% of the score), with
+visibility making up the rest. Honest current state: the live deployment
+is verified by the author (store → allow → deny → forget on testnet); no
+external users are claimed yet. The `web/` dashboard and the client's
+local traction tally are demo surfaces — the submission-grade proof is
+the platform-side per-DID credit metric.
 
 ## Security notes
 

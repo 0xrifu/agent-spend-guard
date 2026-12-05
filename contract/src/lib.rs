@@ -440,6 +440,58 @@ mod tests {
     }
 
     #[test]
+    fn delegated_check_records_spend_on_the_users_counters() {
+        let mut v = Vault::new();
+        store(&mut v, &user(), POLICY_JSON).unwrap();
+        // The agent (delegated) spends $40 three times: daily cap reached.
+        for _ in 0..3 {
+            let out = check(
+                &mut v,
+                &agent_for_alice(),
+                br#"{"amount_cents": 4000, "counterparty": "coffee-shop"}"#,
+            )
+            .unwrap();
+            assert_eq!(out, br#"{"allowed":true,"reason":"ALLOW"}"#);
+        }
+        // The user's own next check sees the agent's recorded spend.
+        let out = check(
+            &mut v,
+            &user(),
+            br#"{"amount_cents": 100, "counterparty": "coffee-shop"}"#,
+        )
+        .unwrap();
+        assert_eq!(out, br#"{"allowed":false,"reason":"DAILY_CAP_EXCEEDED"}"#);
+    }
+
+    #[test]
+    fn delegated_check_cannot_reach_another_users_policy() {
+        let mut v = Vault::new();
+        store(&mut v, &user(), POLICY_JSON).unwrap();
+        // An agent delegated for Bob (host reports Bob as calling user)
+        // gets NO_POLICY; Alice's record is unreachable from his context.
+        let agent_for_bob = CallerContext {
+            calling_user_did: "did:t3n:bob".into(),
+            is_delegated: true,
+            now_secs: DAY0,
+        };
+        let out = check(
+            &mut v,
+            &agent_for_bob,
+            br#"{"amount_cents": 100, "counterparty": "coffee-shop"}"#,
+        )
+        .unwrap();
+        assert_eq!(out, br#"{"allowed":false,"reason":"NO_POLICY"}"#);
+        // Alice's allowance is untouched by Bob's agent.
+        let out = check(
+            &mut v,
+            &agent_for_alice(),
+            br#"{"amount_cents": 100, "counterparty": "coffee-shop"}"#,
+        )
+        .unwrap();
+        assert_eq!(out, br#"{"allowed":true,"reason":"ALLOW"}"#);
+    }
+
+    #[test]
     fn malformed_inputs_error_without_echoing_values() {
         let mut v = Vault::new();
         let err = store(&mut v, &user(), br#"{"per_tx_cap_cents": "lots"}"#).unwrap_err();

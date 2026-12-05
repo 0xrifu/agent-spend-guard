@@ -69,6 +69,33 @@ test("allow within policy, deny over caps and off-allowlist, rollover next day",
   assert.ok(traction.checks >= 10);
 });
 
+test("allowlist matching is exact; threshold boundary; midnight rollover", async () => {
+  let now = DAY0 + 86_399; // last second of the UTC day
+  const guard = new LocalSpendGuard(() => now);
+  const did = "did:t3n:alice";
+  await guard.setPolicy(did, POLICY);
+
+  // Near-miss counterparties never match.
+  for (const nearMiss of ["Coffee-Shop", "coffee-shop ", "coffee", ""]) {
+    assert.deepEqual(await guard.checkSpend(did, 100, nearMiss), {
+      allowed: false,
+      reason: "COUNTERPARTY_NOT_ALLOWED",
+    });
+  }
+  // Exactly at the $40 approval threshold: allowed.
+  assert.equal((await guard.checkSpend(did, 4_000, "coffee-shop")).allowed, true);
+  // One cent above: approval required, and nothing is recorded.
+  assert.deepEqual(await guard.checkSpend(did, 4_001, "coffee-shop"), {
+    allowed: false,
+    reason: "APPROVAL_REQUIRED",
+  });
+  assert.equal((await guard.checkSpend(did, 4_000, "coffee-shop")).allowed, true);
+
+  // One second later is a new UTC day: the counter resets.
+  now = DAY0 + 86_400;
+  assert.equal((await guard.checkSpend(did, 4_000, "coffee-shop")).allowed, true);
+});
+
 test("policies are isolated per DID and forget removes them", async () => {
   const guard = new LocalSpendGuard(() => DAY0);
   await guard.setPolicy("did:t3n:alice", POLICY);
