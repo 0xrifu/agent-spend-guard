@@ -1,5 +1,7 @@
 # Agent Spend Guard
 
+[![CI](https://github.com/0xrifu/agent-spend-guard/actions/workflows/test.yml/badge.svg)](https://github.com/0xrifu/agent-spend-guard/actions/workflows/test.yml)
+
 A privacy-preserving spending-policy guard for AI agents, built on the
 Terminal 3 (T3N) platform for the Build+Scale Agent Micro Grant.
 
